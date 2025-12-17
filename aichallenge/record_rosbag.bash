@@ -47,6 +47,7 @@ TOPICS=(
     "/robot_description"
     "/rosout"
     "/sensing/lidar/scan"
+    "/sensing/camera/image_raw"
     "/sensing/gnss/gnss_fixed"
     "/sensing/gnss/nav_sat_fix"
     "/sensing/gnss/pose"
