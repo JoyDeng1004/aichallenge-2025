@@ -4,7 +4,7 @@ from typing import Dict
 import numpy as np
 import torch
 
-from lib.model import TinyLidarNet, TinyLidarNetSmall
+from lib.model import TinyLidarNet, TinyLidarNetSmall, TinyLidarImageNet
 
 
 def extract_params_to_dict(model: torch.nn.Module) -> Dict[str, np.ndarray]:
@@ -48,29 +48,37 @@ def load_model(
     """Initializes the model architecture and loads weights from a checkpoint.
 
     Args:
-        model_name: The name of the architecture ('tinylidarnet' or 'tinylidarnet_small').
+        model_name: The name of the architecture.
         input_dim: The size of the input dimension (e.g., LiDAR rays).
         output_dim: The size of the output dimension (e.g., control commands).
         ckpt_path: The path to the PyTorch checkpoint file (.pth).
 
     Returns:
         The PyTorch model instance with loaded weights.
-
-    Raises:
-        ValueError: If the provided model_name is not supported.
-        FileNotFoundError: If the checkpoint file does not exist at ckpt_path.
     """
-    if model_name == "tinylidarnet":
+    name_lower = model_name.lower()
+    
+    if name_lower == "tinylidarnet":
         model = TinyLidarNet(input_dim=input_dim, output_dim=output_dim)
-    elif model_name == "tinylidarnet_small":
+    elif name_lower == "tinylidarnet_small":
         model = TinyLidarNetSmall(input_dim=input_dim, output_dim=output_dim)
+    elif name_lower == "tinylidarimagenet":
+        model = TinyLidarImageNet(input_dim=input_dim, output_dim=output_dim)
     else:
         raise ValueError(f"Unknown model name: {model_name}")
 
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
 
-    state_dict = torch.load(ckpt_path, map_location="cpu")
+    # Load checkpoint
+    checkpoint = torch.load(ckpt_path, map_location="cpu")
+    
+    # Extract state_dict if it's wrapped in a checkpoint dict
+    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        state_dict = checkpoint["model_state_dict"]
+    else:
+        state_dict = checkpoint
+
     model.load_state_dict(state_dict)
     print(f"Loaded checkpoint: {ckpt_path}")
     return model
@@ -110,7 +118,10 @@ def main() -> None:
         description="Convert PyTorch weights to NumPy.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    parser.add_argument("--model", type=str, choices=["tinylidarnet", "tinylidarnet_small"], default="tinylidarnet", help="Model architecture")
+    parser.add_argument("--model", type=str, 
+                        choices=["tinylidarnet", "tinylidarnet_small", "TinyLidarImageNet"], 
+                        default="tinylidarnet", 
+                        help="Model architecture")
     parser.add_argument("--input-dim", type=int, default=1080, help="Input dimension size")
     parser.add_argument("--output-dim", type=int, default=2, help="Output dimension size")
     parser.add_argument("--ckpt", type=Path, required=True, help="Source .pth checkpoint")

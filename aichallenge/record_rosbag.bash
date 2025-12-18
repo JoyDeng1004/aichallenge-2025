@@ -48,6 +48,7 @@ TOPICS=(
     "/rosout"
     "/sensing/lidar/scan"
     "/sensing/camera/image_raw"
+    "/sensing/camera/camera_info"
     "/sensing/gnss/gnss_fixed"
     "/sensing/gnss/nav_sat_fix"
     "/sensing/gnss/pose"

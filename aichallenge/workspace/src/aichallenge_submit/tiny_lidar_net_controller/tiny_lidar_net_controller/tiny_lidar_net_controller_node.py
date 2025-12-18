@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 import time
 import numpy as np
+import cv2
+from cv_bridge import CvBridge
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, Image, CameraInfo
 from autoware_auto_control_msgs.msg import AckermannControlCommand
+import message_filters
+from tf2_ros import Buffer, TransformListener
 
 from tiny_lidar_net_controller_core import TinyLidarNetCore
 
@@ -25,7 +29,7 @@ class TinyLidarNetNode(Node):
         self.declare_parameter('log_interval_sec', 5.0)
         self.declare_parameter('model.input_dim', 1080)
         self.declare_parameter('model.output_dim', 2)
-        self.declare_parameter('model.architecture', 'large')
+        self.declare_parameter('model.architecture', 'TinyLidarImageNet')  # Default updated
         self.declare_parameter('model.ckpt_path', '')
         self.declare_parameter('max_range', 30.0)
         self.declare_parameter('acceleration', 0.1)
@@ -43,6 +47,7 @@ class TinyLidarNetNode(Node):
         
         self.debug = self.get_parameter('debug').value
         self.log_interval = self.get_parameter('log_interval_sec').value
+        self.bridge = CvBridge()
 
         try:
             self.core = TinyLidarNetCore(
@@ -61,6 +66,12 @@ class TinyLidarNetNode(Node):
             self.get_logger().error(f"Failed to initialize core logic: {e}")
             raise e
 
+        # --- TF & Camera Info ---
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.K = None
+        self.T_cam_lidar = None
+
         # --- Communication Setup ---
         self.inference_times = []
         self.last_log_time = self.get_clock().now()
@@ -71,33 +82,75 @@ class TinyLidarNetNode(Node):
             depth=1
         )
 
-        self.sub_scan = self.create_subscription(
-            LaserScan, "/scan", self.scan_callback, qos
-        )
+        # --- Subscribers ---
+        # Camera Info (One-shot)
+        self.create_subscription(CameraInfo, "/sensing/camera/camera_info", self.info_callback, qos)
+
+        # Synced Subscribers
+        self.scan_sub = message_filters.Subscriber(self, LaserScan, "/sensing/lidar/scan", qos_profile=qos)
+        self.image_sub = message_filters.Subscriber(self, Image, "/sensing/camera/image_raw", qos_profile=qos)
+
+        self.ts = message_filters.ApproximateTimeSynchronizer([self.scan_sub, self.image_sub], 10, 0.1)
+        self.ts.registerCallback(self.callback)
+
         self.pub_control = self.create_publisher(
             AckermannControlCommand, "/awsim/control_cmd", 1
         )
 
-        self.get_logger().info("TinyLidarNetNode is ready.")
+        self.get_logger().info("TinyLidarNetNode (Image+LiDAR) ready.")
 
-    def scan_callback(self, msg: LaserScan):
-        """Callback for LaserScan subscription.
+    def info_callback(self, msg):
+        if self.K is None:
+            self.K = np.array(msg.k).reshape(3, 3)
+            self.get_logger().info("Camera Info received.")
 
-        Processes the scan data via the core logic and publishes a control command.
+    def get_transform(self):
+        if self.T_cam_lidar is not None:
+            return self.T_cam_lidar
 
-        Args:
-            msg (LaserScan): The incoming ROS 2 LaserScan message.
-        """
+        try:
+            # Look up transform from LiDAR to Camera
+            # Adjust frame names based on your actual TF tree!
+            t = self.tf_buffer.lookup_transform(
+                'camera_optical_link', 'laser', rclpy.time.Time())
+
+            from scipy.spatial.transform import Rotation as R
+            trans = [t.transform.translation.x, t.transform.translation.y, t.transform.translation.z]
+            rot = [t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w]
+
+            mat = np.eye(4)
+            mat[:3, 3] = trans
+            mat[:3, :3] = R.from_quat(rot).as_matrix()
+
+            self.T_cam_lidar = mat
+            self.get_logger().info("TF Transform received.")
+            return mat
+        except Exception as e:
+            # self.get_logger().warn(f"TF lookup failed: {e}")
+            return None
+
+    def callback(self, scan_msg, img_msg):
+        if self.K is None:
+            return
+
+        T = self.get_transform()
+        if T is None:
+            return
+
         start_time = time.monotonic()
 
-        # 1. Convert ROS message to Numpy
-        # We pass the raw array; the core logic handles NaN/Inf and normalization.
-        ranges = np.array(msg.ranges, dtype=np.float32)
+        # Convert Data
+        ranges = np.array(scan_msg.ranges, dtype=np.float32)
+        try:
+            cv_image = self.bridge.imgmsg_to_cv2(img_msg, desired_encoding='rgb8')
+        except Exception as e:
+            self.get_logger().error(f"CV Bridge error: {e}")
+            return
 
-        # 2. Process via Core Logic
-        accel, steer = self.core.process(ranges)
+        # Process
+        accel, steer = self.core.process(ranges, cv_image, self.K, T)
 
-        # 3. Publish Command
+        # Publish
         cmd = AckermannControlCommand()
         cmd.stamp = self.get_clock().now().to_msg()
         cmd.longitudinal.acceleration = float(accel)
@@ -126,7 +179,7 @@ class TinyLidarNetNode(Node):
                     f"Max: {max_time:.2f}ms"
                 )
                 self.inference_times.clear()
-            
+
             self.last_log_time = now
 
 
